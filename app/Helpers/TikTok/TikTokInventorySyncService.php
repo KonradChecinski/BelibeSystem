@@ -42,7 +42,8 @@ class TikTokInventorySyncService
         });
 
         foreach ($groupedByTiktokProduct as $tiktokProductId => $productGroup) {
-            if ($tiktokProductId === '' || $this->publisher->isPlaceholderId((string)$tiktokProductId)) {
+            $tiktokProductId = (string) $tiktokProductId;
+            if ($tiktokProductId === '' || $this->publisher->isPlaceholderId($tiktokProductId)) {
                 continue;
             }
 
@@ -116,7 +117,7 @@ class TikTokInventorySyncService
                 ]);
             }
 
-            TiktokProduct::where('id', $tiktokProductId)->update([
+            TiktokProduct::where('id', (string) $tiktokProductId)->update([
                 'last_synced_at' => now(),
                 'last_sync_error' => null,
             ]);

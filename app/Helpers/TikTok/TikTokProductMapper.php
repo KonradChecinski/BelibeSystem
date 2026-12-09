@@ -7,6 +7,9 @@ use App\Models\Products\ProductModelColor;
 use App\Models\ProductSizeChart;
 use App\Models\TikTok\TiktokProduct;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use InvalidArgumentException;
 use Laraditz\TikTok\Exceptions\TikTokAPIError;
 use Laraditz\TikTok\Models\TiktokShop;
@@ -167,6 +170,11 @@ class TikTokProductMapper
         $productAttributes = $this->buildProductAttributes($model, $categoryId, $shopId);
         if (!empty($productAttributes)) {
             $payload['product_attributes'] = $productAttributes;
+        }
+
+        $certifications = $this->buildCertifications($color, $categoryId, $productAttributes, $shopId);
+        if (!empty($certifications)) {
+            $payload['certifications'] = $certifications;
         }
 
         if ($model->sizeChart) {
@@ -377,7 +385,9 @@ class TikTokProductMapper
                 );
             } elseif (
                 str_contains($attrName, 'kraj pochodzenia')
+                || str_contains($attrName, 'region pochodzenia')
                 || str_contains($attrName, 'country of origin')
+                || str_contains($attrName, 'region of origin')
                 || str_contains($attrName, 'kraj produkcji')
             ) {
                 if ($countryOfOrigin !== '') {
@@ -447,6 +457,237 @@ class TikTokProductMapper
         }
 
         return $result;
+    }
+
+    /**
+     * Build TikTok `certifications` payload based on `GET /product/202309/categories/{category_id}/rules`
+     * and local label/certification images stored in `storage/app/tiktok/certifications/`.
+     */
+    public function buildCertifications(
+        ProductModelColor $color,
+        string $categoryId,
+        array $productAttributes,
+        ?string $shopId = null
+    ): array {
+        $shopKey = $shopId ?: (config('tiktok.shop_id') ?: 'default');
+        $cacheKey = "tiktok_category_rules_certifications_{$shopKey}_{$categoryId}";
+
+        $categoryCertifications = Cache::get($cacheKey);
+        if (!is_array($categoryCertifications)) {
+            try {
+                /** @var LaraditzTikTok $tiktok */
+                $tiktok = app('tiktok');
+                if ($shopId) {
+                    $tiktok->setShopId($shopId);
+                } else {
+                    $defaultShopId = config('tiktok.shop_id') ?: TiktokShop::query()->value('id');
+                    if ($defaultShopId) {
+                        $tiktok->setShopId((string) $defaultShopId);
+                    }
+                }
+
+                $response = $tiktok->product()->categoryRules(
+                    params: ['category_id' => $categoryId],
+                    query: ['locale' => 'pl-PL']
+                );
+
+                $categoryCertifications = data_get($response, 'data.product_certifications', []);
+                if (!is_array($categoryCertifications)) {
+                    $categoryCertifications = [];
+                }
+
+                Cache::put($cacheKey, $categoryCertifications, now()->addHours(6));
+            } catch (\Throwable) {
+                return [];
+            }
+        }
+
+        if (empty($categoryCertifications)) {
+            return [];
+        }
+
+        // Zbuduj mapę wysłanych atrybutów: attribute_id => [value_id, ...]
+        $sentAttrValueIds = [];
+        foreach ($productAttributes as $attr) {
+            $aId = trim((string) ($attr['id'] ?? ''));
+            if ($aId === '') {
+                continue;
+            }
+            foreach ((array) ($attr['values'] ?? []) as $val) {
+                $vId = trim((string) ($val['id'] ?? ''));
+                if ($vId !== '') {
+                    $sentAttrValueIds[$aId][] = $vId;
+                }
+            }
+        }
+
+        $requiredCertifications = [];
+        foreach ($categoryCertifications as $cert) {
+            $certId = trim((string) ($cert['id'] ?? ''));
+            if ($certId === '') {
+                continue;
+            }
+
+            $isRequired = (bool) ($cert['is_required'] ?? false);
+            $conditions = is_array($cert['requirement_conditions'] ?? null) ? $cert['requirement_conditions'] : [];
+
+            $shouldInclude = false;
+            if (empty($conditions)) {
+                $shouldInclude = $isRequired;
+            } else {
+                $hasRecognizedCondition = false;
+                foreach ($conditions as $cond) {
+                    $condType = strtoupper(trim((string) ($cond['condition_type'] ?? '')));
+                    $condAttrId = trim((string) ($cond['attribute_id'] ?? ''));
+                    $condValId = trim((string) ($cond['attribute_value_id'] ?? ''));
+
+                    if ($condType === 'VALUE_ID_MATCH' && $condAttrId !== '' && $condValId !== '') {
+                        $hasRecognizedCondition = true;
+                        if (in_array($condValId, $sentAttrValueIds[$condAttrId] ?? [], true)) {
+                            $shouldInclude = true;
+                            break;
+                        }
+                    } elseif ($condType === 'VALUE_NOT_MATCH' && $condAttrId !== '' && $condValId !== '') {
+                        $hasRecognizedCondition = true;
+                        if (!in_array($condValId, $sentAttrValueIds[$condAttrId] ?? [], true)) {
+                            $shouldInclude = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!$hasRecognizedCondition) {
+                    $shouldInclude = $isRequired;
+                }
+            }
+
+            if ($shouldInclude) {
+                $requiredCertifications[] = $cert;
+            }
+        }
+
+        if (empty($requiredCertifications)) {
+            return [];
+        }
+
+        $result = [];
+        foreach ($requiredCertifications as $cert) {
+            $certId = trim((string) ($cert['id'] ?? ''));
+            $certName = trim((string) ($cert['name'] ?? $certId));
+
+            $imagePaths = $this->resolveCertificationImagePaths($color, $categoryId, $certId);
+            if (empty($imagePaths)) {
+                $baseDir = trim((string) config('tiktok.certifications_path', 'tiktok/certifications'), '/');
+                $details = trim((string) ($cert['document_details'] ?? ''));
+                $detailsNote = $details !== '' ? " Szczegóły: {$details}." : '';
+
+                throw new InvalidArgumentException(
+                    "Kategoria TikTok {$categoryId} wymaga zdjęcia certyfikacji/metki: \"{$certName}\" (ID: {$certId}).{$detailsNote} "
+                    . "Wrzuć zdjęcie metki (.jpg/.png) do folderu storage/app/{$baseDir}/ "
+                    . "(lub do podfolderu categories/{$categoryId}/, certifications/{$certId}/, brands/{marka}/ albo models/{$color->model?->symbol}/)."
+                );
+            }
+
+            $imagesPayload = [];
+            foreach (array_slice($imagePaths, 0, 5) as $path) {
+                $uri = $this->imageUploader->getOrUploadCertificationImageUri($path, $shopId);
+                $imagesPayload[] = ['uri' => $uri];
+            }
+
+            if (!empty($imagesPayload)) {
+                $result[] = [
+                    'id' => $certId,
+                    'images' => $imagesPayload,
+                ];
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Resolve local certification/label image paths for a product color from `storage/app/tiktok/certifications/`.
+     * Lookup priority (first non-empty match wins):
+     * 1. models/{model_symbol}/{color_shortcut}/
+     * 2. models/{model_symbol}/ (or file models/{model_symbol}.{ext})
+     * 3. categories/{category_id}/ (or file categories/{category_id}.{ext})
+     * 4. certifications/{certification_id}/ (or file certifications/{certification_id}.{ext})
+     * 5. brands/{brand_slug}/ (or file brands/{brand_slug}.{ext})
+     * 6. root folder storage/app/tiktok/certifications/ (default label photo(s))
+     *
+     * @return array<int, string>
+     */
+    protected function resolveCertificationImagePaths(
+        ProductModelColor $color,
+        string $categoryId,
+        string $certificationId
+    ): array {
+        $disk = Storage::disk('local');
+        $baseDir = trim((string) config('tiktok.certifications_path', 'tiktok/certifications'), '/');
+        $allowedExtensions = ['jpg', 'jpeg', 'png', 'webp'];
+
+        $filterImages = static function (array $files) use ($allowedExtensions): array {
+            $images = array_values(array_filter($files, static function (string $file) use ($allowedExtensions): bool {
+                $ext = strtolower(pathinfo($file, PATHINFO_EXTENSION));
+                return in_array($ext, $allowedExtensions, true);
+            }));
+            sort($images);
+
+            return $images;
+        };
+
+        $findInDirOrFile = static function (string $candidatePath) use ($disk, $allowedExtensions, $filterImages): array {
+            if ($disk->exists($candidatePath)) {
+                $dirFiles = $filterImages($disk->files($candidatePath));
+                if (!empty($dirFiles)) {
+                    return $dirFiles;
+                }
+            }
+
+            foreach ($allowedExtensions as $ext) {
+                $filePath = $candidatePath . '.' . $ext;
+                if ($disk->exists($filePath)) {
+                    return [$filePath];
+                }
+            }
+
+            return [];
+        };
+
+        $modelSymbol = trim((string) ($color->model?->symbol ?? ''));
+        $colorShortcut = trim((string) ($color->shortcut ?? ''));
+        $brandName = trim((string) ($color->model?->brand?->name ?? ''));
+        $brandSlug = $brandName !== '' ? Str::slug($brandName) : '';
+
+        $candidates = [];
+        if ($modelSymbol !== '' && $colorShortcut !== '') {
+            $candidates[] = "{$baseDir}/models/{$modelSymbol}/{$colorShortcut}";
+        }
+        if ($modelSymbol !== '') {
+            $candidates[] = "{$baseDir}/models/{$modelSymbol}";
+        }
+        if ($categoryId !== '') {
+            $candidates[] = "{$baseDir}/categories/{$categoryId}";
+        }
+        if ($certificationId !== '') {
+            $candidates[] = "{$baseDir}/certifications/{$certificationId}";
+        }
+        if ($brandSlug !== '') {
+            $candidates[] = "{$baseDir}/brands/{$brandSlug}";
+        }
+
+        foreach ($candidates as $candidate) {
+            $found = $findInDirOrFile($candidate);
+            if (!empty($found)) {
+                return $found;
+            }
+        }
+
+        if ($disk->exists($baseDir)) {
+            return $filterImages($disk->files($baseDir));
+        }
+
+        return [];
     }
 
     /**

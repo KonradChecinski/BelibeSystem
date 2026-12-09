@@ -32,9 +32,8 @@ class ClientInvoice extends Model
 
     //Type
     //1 - Faktura
-    //2 - Paragon
-    //3 - Faktura korygująca
-
+    //2 - Faktura korygująca
+    //3 - Paragon
 
     public function client(): BelongsTo
     {

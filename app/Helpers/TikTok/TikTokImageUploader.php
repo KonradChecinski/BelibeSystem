@@ -5,6 +5,7 @@ namespace App\Helpers\TikTok;
 use App\Models\Products\ProductImage;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
@@ -35,6 +36,69 @@ class TikTokImageUploader
 
         $productImage->tiktok_uri = $uri;
         $productImage->save();
+
+        return $uri;
+    }
+
+    /**
+     * Upload (or return cached TikTok URI for) a certification/label image located on the local storage disk
+     * (e.g. storage/app/tiktok/certifications/...).
+     * Automatically converts WEBP to JPG and downscales oversized photos (> 3000px) so TikTok Shop accepts them.
+     */
+    public function getOrUploadCertificationImageUri(string $storageRelativePath, ?string $shopId = null): string
+    {
+        $normalizedPath = ltrim(str_replace('\\', '/', trim($storageRelativePath)), '/');
+        $disk = Storage::disk('local');
+
+        if ($normalizedPath === '' || !$disk->exists($normalizedPath)) {
+            throw new RuntimeException("Brak pliku zdjęcia certyfikacji TikTok (storage/app/{$normalizedPath}).");
+        }
+
+        $shopKey = $shopId ?: (config('tiktok.shop_id') ?: 'default');
+        $fingerprint = md5(implode('|', [
+            $shopKey,
+            $normalizedPath,
+            (string) $disk->lastModified($normalizedPath),
+            (string) $disk->size($normalizedPath),
+        ]));
+        $cacheKey = 'tiktok_certification_image_uri_' . $fingerprint;
+
+        $cachedUri = Cache::get($cacheKey);
+        if (is_string($cachedUri) && $cachedUri !== '') {
+            return $cachedUri;
+        }
+
+        $binary = $disk->get($normalizedPath);
+        $filename = basename($normalizedPath);
+        $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+
+        try {
+            $img = Image::make($binary);
+            $maxDim = 3000;
+            $needsResize = $img->width() > $maxDim || $img->height() > $maxDim;
+            $needsConvert = !in_array($ext, ['jpg', 'jpeg', 'png'], true);
+
+            if ($needsResize) {
+                $img->resize($maxDim, $maxDim, function ($constraint) {
+                    $constraint->aspectRatio();
+                    $constraint->upsize();
+                });
+            }
+
+            if ($needsResize || $needsConvert) {
+                $targetFormat = $ext === 'png' ? 'png' : 'jpg';
+                $binary = (string) $img->encode($targetFormat, 90);
+                if ($needsConvert) {
+                    $filename = pathinfo($filename, PATHINFO_FILENAME) . '.' . $targetFormat;
+                }
+            }
+        } catch (\Throwable) {
+            // Jeśli Intervention Image nie obsługuje pliku, wyślij oryginał bez modyfikacji
+        }
+
+        $uri = $this->uploadBinaryToTikTok($binary, $filename, 'CERTIFICATION_IMAGE', $shopId);
+
+        Cache::put($cacheKey, $uri, now()->addDays(30));
 
         return $uri;
     }

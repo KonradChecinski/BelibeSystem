@@ -23,6 +23,7 @@ return [
     ],
     'currency' => env('TIKTOK_CURRENCY', 'PLN'),
     'size_attribute_name' => env('TIKTOK_SIZE_ATTRIBUTE_NAME', 'Rozmiar'),
+    'certifications_path' => env('TIKTOK_CERTIFICATIONS_PATH', 'tiktok/certifications'),
     'authorization_url' => env('TIKTOK_AUTHORIZATION_URL', 'https://services.tiktokshop.com/open/authorize'),
     'auth_url' => 'https://auth.tiktok-shops.com',
     'base_url' => 'https://open-api.tiktokglobalshop.com',

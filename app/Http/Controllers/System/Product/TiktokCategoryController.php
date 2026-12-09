@@ -46,7 +46,7 @@ class TiktokCategoryController extends Controller
         ];
 
         $shop = TiktokShop::query()
-            ->when(config('tiktok.shop_id'), fn ($q, $id) => $q->where('id', $id))
+            ->when(config('tiktok.shop_id'), fn ($q, $id) => $q->where('id', (string) $id))
             ->first() ?? TiktokShop::query()->first();
 
         if (!$shop) {
